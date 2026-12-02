@@ -54,7 +54,7 @@ dependencies {
     implementation("org.eclipse.jgit:org.eclipse.jgit:7.8.0.202609011348-r")
     implementation("com.google.code.gson:gson:2.14.0")
     // IntelliJ 2026.3 no longer exposes Jackson to plugin class loaders, so bundle it (the whole window failed to build without it).
-    implementation("com.fasterxml.jackson.core:jackson-databind:2.18.4")
+    implementation("com.fasterxml.jackson.core:jackson-databind:2.18.12")
 
     implementation("software.amazon.awssdk:dynamodb:2.56.0")
     implementation("software.amazon.awssdk:auth:2.56.0")
