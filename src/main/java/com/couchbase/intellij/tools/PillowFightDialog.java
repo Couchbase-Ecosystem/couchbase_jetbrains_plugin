@@ -627,6 +627,8 @@ public class PillowFightDialog extends DialogWrapper {
         panel.setBorder(new EmptyBorder(0, 15, 0, 20));
         JBScrollPane jbScrollPane = new JBScrollPane(panel);
         jbScrollPane.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+        // fitToContent reserves space for the scrollbar. Keep the viewport from adding it to the form's insets.
+        jbScrollPane.getVerticalScrollBar().putClientProperty(JBScrollPane.IGNORE_SCROLLBAR_IN_INSETS, true);
 
         collapsiblePanel1.setPanelToggleListener(() -> fitToContent(jbScrollPane));
 
@@ -635,10 +637,7 @@ public class PillowFightDialog extends DialogWrapper {
 
     /** Grows or shrinks the dialog with the advanced section, staying within 80% of the screen height. */
     private void fitToContent(JBScrollPane scrollPane) {
-        // Size the scroll pane from its view, not from JBScrollPane's own preferred size: right after collapsing the
-        // tall expanded layout, its layout still counts the vertical scroll bar (even with the bar policy switched
-        // off), so the dialog came back one scroll bar wider than its compact size. The bar is added below only when
-        // the content really is taller than the limit.
+        // Measure the form independently of the current scrollbar visibility after a toggle.
         JViewport viewport = scrollPane.getViewport();
         viewport.setViewPosition(new Point(0, 0));
         Component view = viewport.getView();
