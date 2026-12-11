@@ -53,8 +53,8 @@ public class CbShellEmulator  {
 
     private void onClusterConnected(ActiveCluster activeCluster) {
         clearTerminal();
-        if (activeCluster.usesCertificateAuthentication()) {
-            terminalWidget.writePlainMessage("The embedded CB Shell requires a username/password connection. Certificate authentication is active for the explorer and query workbench.");
+        if (activeCluster.usesCertificateAuthentication() || activeCluster.usesJwtAuthentication()) {
+            terminalWidget.writePlainMessage("The embedded CB Shell requires a username/password connection.");
             return;
         }
 

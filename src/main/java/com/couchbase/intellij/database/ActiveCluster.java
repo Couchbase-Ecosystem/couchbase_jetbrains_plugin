@@ -20,6 +20,7 @@ import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.ui.Messages;
 import com.intellij.ui.ColorUtil;
+import com.intellij.util.concurrency.AppExecutorUtil;
 import org.apache.commons.lang3.StringUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -50,13 +51,18 @@ public class ActiveCluster implements CouchbaseClusterEntity {
     private volatile Cluster cluster;
     private volatile SavedCluster savedCluster;
     private String password;
-    private ConnectionAuthentication authentication;
+    private volatile ConnectionAuthentication authentication;
 
     public ConnectionAuthentication getAuthentication() { return authentication; }
 
     public boolean usesCertificateAuthentication() {
         return savedCluster != null && savedCluster.usesCertificateAuthentication();
     }
+    public boolean usesJwtAuthentication() {
+        SavedCluster current = savedCluster;
+        return current != null && current.usesJwtAuthentication();
+    }
+
     private List<String> services;
     private String version;
 
@@ -155,7 +161,7 @@ public class ActiveCluster implements CouchbaseClusterEntity {
             disconnect();
         }
 
-        ProgressManager.getInstance().run(new Task.Backgroundable(null, "Connecting to Couchbase cluster '" + savedCluster.getId() + "'", true) {
+        ProgressManager.getInstance().run(new Task.Backgroundable(null, "Connecting to Couchbase cluster '" + savedCluster.getName() + "'", true) {
             @Override
             public void run(@NotNull ProgressIndicator indicator) {
                 try {
@@ -166,21 +172,31 @@ public class ActiveCluster implements CouchbaseClusterEntity {
                                     + (savedCluster.getQueryParams() == null ? "" : savedCluster.getQueryParams()),
                             authentication.clusterOptions());
 
-                    cluster.waitUntilReady(Duration.ofSeconds(10));
-                    ActiveCluster.this.cluster = cluster;
-                    ActiveCluster.this.authentication = authentication;
+                    try {
+                        cluster.waitUntilReady(Duration.ofSeconds(10));
+                        authentication.startRefresh(cluster, AppExecutorUtil.getAppScheduledExecutorService());
+                    } catch (Throwable ex) {
+                        authentication.stopRefresh();
+                        try {
+                            cluster.disconnect();
+                        } catch (Exception cleanup) {
+                            ex.addSuppressed(cleanup);
+                        }
+                        throw ex;
+                    }
                     ActiveCluster.this.savedCluster = savedCluster;
-                    ActiveCluster.this.password = password;
+                    ActiveCluster.this.password = savedCluster.usesJwtAuthentication() ? null : password;
                     ActiveCluster.this.disconnectListener = disconnectListener;
+                    ActiveCluster.this.authentication = authentication;
+                    ActiveCluster.this.cluster = cluster;
 
                     EventBus eventBus = cluster.environment().eventBus();
                     eventBus.subscribe(event -> {
                         if (event instanceof UnexpectedEndpointDisconnectedEvent) {
-                            if (cluster != null) {
+                            if (cluster == ActiveCluster.this.cluster) {
                                 if (ReconnectOnDisconnect.get()) {
                                     try {
                                         Log.info("Reconnecting to cluster '" + savedCluster.getId() + "'");
-                                        cluster.disconnect();
                                         connect(savedCluster, connectListener, disconnectListener);
                                     } catch (Exception e) {
                                         throw new RuntimeException(e);
@@ -191,7 +207,7 @@ public class ActiveCluster implements CouchbaseClusterEntity {
                                 ApplicationManager.getApplication().invokeLater(() -> {
                                     try {
                                         Messages.showErrorDialog(
-                                                String.format("Lost connection to cluster '%s'", savedCluster.getId()),
+                                                String.format("Lost connection to cluster '%s'", savedCluster.getName()),
                                                 "Lost connection"
                                         );
                                     } catch (Exception e) {
@@ -262,7 +278,7 @@ public class ActiveCluster implements CouchbaseClusterEntity {
                     }
                     e.printStackTrace(new PrintWriter(sw, true));
                     ApplicationManager.getApplication().invokeLater(() -> Messages.showErrorDialog(
-                            String.format("Error while connecting to cluster '%s': %s", savedCluster.getId(), sw.toString()),
+                            String.format("Error while connecting to cluster '%s': %s", savedCluster.getName(), sw.toString()),
                             "Failed to connect to cluster"
                     ));
                     Log.error("Error while connecting to Couchbase cluster '" + savedCluster.getId() + "'", e);
@@ -278,6 +294,8 @@ public class ActiveCluster implements CouchbaseClusterEntity {
     }
 
     public void disconnect() {
+        ConnectionAuthentication currentAuthentication = authentication;
+        if (currentAuthentication != null) currentAuthentication.stopRefresh();
         if (cluster != null) {
             try {
                 cluster.disconnect();
@@ -318,8 +336,8 @@ public class ActiveCluster implements CouchbaseClusterEntity {
     }
 
     public String getPassword() {
-        if (usesCertificateAuthentication()) {
-            throw new IllegalStateException("This external tool requires a username/password connection; the keystore password cannot be used as a database password.");
+        if (usesCertificateAuthentication() || usesJwtAuthentication()) {
+            throw new IllegalStateException("This external tool requires a username/password connection.");
         }
         return this.password;
     }

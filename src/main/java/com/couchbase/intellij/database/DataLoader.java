@@ -400,8 +400,12 @@ public class DataLoader {
     }
 
     public static Set<String> listBucketNames(SavedCluster settings, String secret) {
+        return listBucketNames(settings, ConnectionAuthentication.load(settings, secret));
+    }
+
+    public static Set<String> listBucketNames(SavedCluster settings, ConnectionAuthentication authentication) {
         Cluster cluster = Cluster.connect(settings.getUrl()
-                + Objects.toString(settings.getQueryParams(), ""), ConnectionAuthentication.load(settings, secret).clusterOptions());
+                + Objects.toString(settings.getQueryParams(), ""), authentication.clusterOptions());
         try {
             cluster.waitUntilReady(Duration.ofSeconds(10));
             return new HashSet<>(cluster.buckets().getAllBuckets().keySet());
@@ -425,13 +429,24 @@ public class DataLoader {
 
     /** Persist after a successful connection test; keep the old connection intact on validation failure. */
     public static SavedCluster saveDatabaseCredentials(SavedCluster sc, String secret, SavedCluster previous) {
-        String identity = sc.usesCertificateAuthentication() ? "certificate" : sc.getUsername();
-        sc.setId(identity + ":" + sc.getName());
+        if (sc.usesJwtAuthentication()) {
+            sc.setId(previous != null && previous.usesJwtAuthentication()
+                    ? previous.getId() : "jwt-" + java.util.UUID.randomUUID());
+        } else {
+            String identity = sc.usesCertificateAuthentication() ? "certificate" : sc.getUsername();
+            sc.setId(identity + ":" + sc.getName());
+        }
         Clusters clusters = ClustersStorage.getInstance().getValue();
         for (SavedCluster existing : clusters.getMap().values()) {
             if (previous != null && Objects.equals(previous.getId(), existing.getId())) continue;
             if (Objects.equals(existing.getId(), sc.getId())) throw new DuplicatedClusterNameAndUserException();
-            boolean sameIdentity = sc.usesCertificateAuthentication() == existing.usesCertificateAuthentication()
+            if (sc.usesJwtAuthentication()) {
+                if (existing.usesJwtAuthentication() && Objects.equals(sc.getName(), existing.getName())) {
+                    throw new DuplicatedClusterNameAndUserException();
+                }
+                continue;
+            }
+            boolean sameIdentity = sc.getAuthenticationType().equals(existing.getAuthenticationType())
                     && (sc.usesCertificateAuthentication()
                         ? Objects.equals(sc.getClientKeyStorePath(), existing.getClientKeyStorePath())
                         : Objects.equals(sc.getUsername(), existing.getUsername()));
