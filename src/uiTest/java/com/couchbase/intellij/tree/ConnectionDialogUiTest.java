@@ -28,6 +28,30 @@ public class ConnectionDialogUiTest extends DialogUiTestCase {
     }
 
     @Test
+    public void oauthShowsProviderFieldsAndValidatesAnOptionalTarget() {
+        DialogFixture dialog = connectionDialog();
+        dialog.comboBox("connectionAuthentication").selectItem("OAuth 2.0 (JWT)");
+        dialog.checkBox("connectionSsl").requireSelected().requireDisabled();
+        dialog.textBox("connectionOauthEndpoint").requireVisible();
+        dialog.textBox("connectionOauthClientId").requireVisible();
+        dialog.textBox("connectionOauthClientSecret").requireVisible();
+        dialog.textBox("connectionOauthCa").requireVisible();
+        dialog.button(JButtonMatcher.withText("Test Connection")).click();
+        dialog.label("connectionError").requireText("<html>Name can't be empty<br>"
+                + "Connection String can't be empty<br>Token endpoint can't be empty<br>Client ID can't be empty<br>Client secret can't be empty</html>");
+
+        dialog.label(org.assertj.swing.core.matcher.JLabelMatcher.withText("OAuth request options")).click();
+        dialog.comboBox("connectionOauthClientAuthentication").selectItem("Request body (client_secret_post)");
+        dialog.comboBox("connectionOauthTargetParameter").selectItem("resource");
+        dialog.textBox("connectionOauthTargetValue").requireVisible();
+        dialog.button(JButtonMatcher.withText("Test Connection")).click();
+        assertTrue(dialog.label("connectionError").text().contains("Resource URI can't be empty"));
+        dialog.comboBox("connectionAuthentication").selectItem("Username and password");
+        dialog.textBox("connectionUsername").requireVisible();
+        dialog.checkBox("connectionSsl").requireEnabled();
+    }
+
+    @Test
     public void saveShowsAllRequiredFieldsAndAllowsCorrection() {
         DialogFixture dialog = connectionDialog();
         dialog.button(JButtonMatcher.withText("Save")).click();

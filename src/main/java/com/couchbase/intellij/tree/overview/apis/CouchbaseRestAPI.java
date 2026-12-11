@@ -3,6 +3,7 @@ package com.couchbase.intellij.tree.overview.apis;
 import com.couchbase.client.core.deps.com.google.common.reflect.TypeToken;
 import com.couchbase.client.java.json.JsonObject;
 import com.couchbase.intellij.database.ActiveCluster;
+import com.couchbase.intellij.database.ConnectionAuthentication;
 import com.couchbase.intellij.database.Permissions;
 import com.couchbase.intellij.tree.overview.range.Range;
 import com.couchbase.intellij.tree.overview.range.RangeData;
@@ -18,7 +19,6 @@ import java.io.*;
 import java.lang.reflect.Type;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,8 +30,7 @@ import java.util.stream.Collectors;
 public class CouchbaseRestAPI {
 
     public static String getMetaDocument(String bucket, String scope, String collection, String id) throws Exception {
-        String result = callSingleEndpoint(endpoint(CouchbaseService.MANAGEMENT, docPath(bucket, scope, collection, id)),
-                ActiveCluster.getInstance().getClusterURL());
+        String result = callSingleEndpoint(CouchbaseService.MANAGEMENT, docPath(bucket, scope, collection, id));
 
         JsonObject object = JsonObject.fromJson(result);
         object.removeKey("json");
@@ -39,8 +38,7 @@ public class CouchbaseRestAPI {
     }
 
     public static List<String> listKVDocuments(String bucket, String scope, String collection, int skip, int limit, String start, String end) throws Exception {
-        String result = callSingleEndpoint(endpoint(CouchbaseService.MANAGEMENT, kvDocumentsPath(bucket, scope, collection, skip, limit, start, end)),
-                ActiveCluster.getInstance().getClusterURL());
+        String result = callSingleEndpoint(CouchbaseService.MANAGEMENT, kvDocumentsPath(bucket, scope, collection, skip, limit, start, end));
 
         Gson gson = new Gson();
         KVDocsList response = gson.fromJson(result, KVDocsList.class);
@@ -115,8 +113,7 @@ public class CouchbaseRestAPI {
                 "  }\n" +
                 "]";
 
-        String content = callPostSingleEndpoint(endpoint(CouchbaseService.MANAGEMENT, "/pools/default/stats/range/"),
-                ActiveCluster.getInstance().getClusterURL(), payload);
+        String content = callPostSingleEndpoint(CouchbaseService.MANAGEMENT, "/pools/default/stats/range/", payload);
 
         Gson gson = new GsonBuilder().create();
 
@@ -145,7 +142,7 @@ public class CouchbaseRestAPI {
             key += ":" + scope + ":" + collection + ":" + indexName;
         }
 
-        List<String> calls = callAllEndpoints(endpoint(CouchbaseService.INDEX, "/api/v1/stats/" + bucket + "." + scope + "." + collection), ActiveCluster.getInstance().getClusterURL());
+        List<String> calls = callAllEndpoints(CouchbaseService.INDEX, "/api/v1/stats/" + bucket + "." + scope + "." + collection);
 
         Log.debug("Endpoint results " + calls.size());
         Gson gson = new GsonBuilder().create();
@@ -174,80 +171,88 @@ public class CouchbaseRestAPI {
 
     public static ServerOverview getOverview() throws Exception {
 
-        String content = callSingleEndpoint(endpoint(CouchbaseService.MANAGEMENT, "/pools/nodes"), ActiveCluster.getInstance().getClusterURL());
+        String content = callSingleEndpoint(CouchbaseService.MANAGEMENT, "/pools/nodes");
         Gson gson = new GsonBuilder().serializeNulls().create();
         return gson.fromJson(content, ServerOverview.class);
     }
 
     public static BucketOverview getBucketOverview(String bucket) throws Exception {
 
-        String content = callSingleEndpoint(endpoint(CouchbaseService.MANAGEMENT, "/pools/default/buckets/" + bucket), ActiveCluster.getInstance().getClusterURL());
+        String content = callSingleEndpoint(CouchbaseService.MANAGEMENT, "/pools/default/buckets/" + bucket);
         Gson gson = new GsonBuilder().serializeNulls().create();
         return gson.fromJson(content, BucketOverview.class);
     }
 
     public static Permissions callWhoAmIEndpoint() throws Exception {
-        String content = callSingleEndpoint(endpoint(CouchbaseService.MANAGEMENT, "/whoami"), ActiveCluster.getInstance().getClusterURL());
+        String content = callSingleEndpoint(CouchbaseService.MANAGEMENT, "/whoami");
         Gson gson = new GsonBuilder().serializeNulls().create();
         return gson.fromJson(content, Permissions.class);
     }
 
-    /**
-     * The {@code port + path} endpoint of {@code service}, using the TLS port when the active cluster uses TLS
-     * (the same setting {@link #setupConnection} uses to pick the https scheme).
-     */
-    private static String endpoint(CouchbaseService service, String path) {
-        return service.endpoint(ActiveCluster.getInstance().isSSLEnabled(), path);
+    private static ConnectionAuthentication activeAuthentication() {
+        ActiveCluster active = ActiveCluster.getInstance();
+        ConnectionAuthentication authentication = active.getAuthentication();
+        if (authentication == null) throw new IllegalStateException("Connect to a Couchbase cluster first.");
+        return authentication;
     }
 
-    private static String callSingleEndpoint(String endpoint, String cbURL) throws Exception {
-        List<String> servers = NSLookup.getServerURL(cbURL);
-        return callGetEndpoint(endpoint, servers.get(0));
+    private static String callSingleEndpoint(CouchbaseService service, String path) throws Exception {
+        ConnectionAuthentication auth = activeAuthentication();
+        String server = NSLookup.getServerURL(auth.clusterUrl()).getFirst();
+        return callEndpoint(auth, true, service, path, server, null);
     }
 
-    private static List<String> callAllEndpoints(String endpoint, String cbURL) throws Exception {
-        List<String> servers = NSLookup.getServerURL(cbURL);
-        Log.debug("Servers Found:" + servers.toString());
+    private static List<String> callAllEndpoints(CouchbaseService service, String path) {
+        ConnectionAuthentication auth = activeAuthentication();
+        List<String> servers = NSLookup.getServerURL(auth.clusterUrl());
+        Log.debug("Servers Found:" + servers);
         List<CompletableFuture<String>> futureList = servers.parallelStream()
-                .map(key -> CompletableFuture.supplyAsync(() -> {
+                .map(server -> CompletableFuture.supplyAsync(() -> {
                     try {
-                        return callGetEndpoint(endpoint, key);
+                        return callEndpoint(auth, true, service, path, server, null);
                     } catch (Exception e) {
                         return null;
                     }
                 }))
                 .collect(Collectors.toList());
-
-        return futureList.stream()
-                .map(CompletableFuture::join)
-                .collect(Collectors.toList());
-
+        return futureList.stream().map(CompletableFuture::join).collect(Collectors.toList());
     }
 
-    private static String callPostSingleEndpoint(String endpoint, String serverURL, String data) throws Exception {
-        List<String> servers = NSLookup.getServerURL(serverURL);
-        return callEndpoint(false, endpoint, servers.get(0), data);
+    private static String callPostSingleEndpoint(CouchbaseService service, String path, String data) throws Exception {
+        ConnectionAuthentication auth = activeAuthentication();
+        String server = NSLookup.getServerURL(auth.clusterUrl()).getFirst();
+        return callEndpoint(auth, false, service, path, server, data);
     }
 
-    private static String callGetEndpoint(String endpoint, String serverURL) throws Exception {
-        return callEndpoint(true, endpoint, serverURL, null);
-    }
-
-    public static CompletableFuture<String> callFTS(boolean isScoped, String bucket, String scope, String indexName, String query) throws Exception {
+    public static CompletableFuture<String> callFTS(boolean isScoped, String bucket, String scope, String indexName, String query) {
+        ConnectionAuthentication auth = activeAuthentication();
+        String server = ActiveCluster.searchNodes().getFirst();
+        if (auth != activeAuthentication()) throw new IllegalStateException("The active Couchbase connection changed.");
         String path = isScoped
                 ? "/api/bucket/" + bucket + "/scope/" + scope + "/index/" + indexName + "/query"
                 : "/api/index/" + indexName + "/query";
-        return callEndpointAllowErrors(false, endpoint(CouchbaseService.SEARCH, path), ActiveCluster.searchNodes().get(0), query);
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                HttpURLConnection conn = setupConnection(auth, false, CouchbaseService.SEARCH, path, server, query);
+                try {
+                    return readResponse(conn);
+                } finally {
+                    conn.disconnect();
+                }
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        }, executor);
     }
 
-    private static HttpURLConnection setupConnection(boolean isGet, String endpoint, String serverURL, String data) throws Exception {
-        String urlContent = (ActiveCluster.getInstance().isSSLEnabled() ? "https://" : "http://") + serverURL + ":" + endpoint;
+    private static HttpURLConnection setupConnection(ConnectionAuthentication auth, boolean isGet, CouchbaseService service,
+                                                     String path, String server, String data) throws Exception {
+        boolean tls = auth.tlsEnabled();
+        String urlContent = (tls ? "https://" : "http://") + server + ":" + service.endpoint(tls, path);
         URL url = java.net.URI.create(urlContent).toURL();
 
-        HttpURLConnection conn;
-        if (ActiveCluster.getInstance().isSSLEnabled()) {
-            conn = (HttpsURLConnection) url.openConnection();
-            if (!ActiveCluster.getInstance().usesCertificateAuthentication()) {
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        if (conn instanceof HttpsURLConnection secure && !auth.hasTlsConfiguration()) {
             TrustManager[] trustAllCerts = new TrustManager[]{
                     new X509TrustManager() {
                         public java.security.cert.X509Certificate[] getAcceptedIssuers() {
@@ -263,31 +268,23 @@ public class CouchbaseRestAPI {
             };
             SSLContext sc = SSLContext.getInstance("SSL");
             sc.init(null, trustAllCerts, new java.security.SecureRandom());
-            ((HttpsURLConnection) conn).setSSLSocketFactory(sc.getSocketFactory());
+            secure.setSSLSocketFactory(sc.getSocketFactory());
+        }
+        try {
+            conn.setRequestMethod(isGet ? "GET" : "POST");
+            auth.configureRestConnection(conn);
+            if (!isGet) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(data.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
             }
-        } else {
-            conn = (HttpURLConnection) url.openConnection();
+            return conn;
+        } catch (Exception ex) {
+            conn.disconnect();
+            throw ex;
         }
-
-        conn.setRequestMethod(isGet ? "GET" : "POST");
-        ActiveCluster active = ActiveCluster.getInstance();
-        var authentication = active.getAuthentication();
-        if (authentication == null) {
-            authentication = com.couchbase.intellij.database.ConnectionAuthentication.load(active.getSavedCluster(), active.getPassword());
-        }
-        authentication.configureRestConnection(conn);
-
-        if (!isGet) {
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-
-            try (OutputStream os = conn.getOutputStream()) {
-                byte[] input = data.getBytes("utf-8");
-                os.write(input, 0, input.length);
-            }
-        }
-
-        return conn;
     }
 
     private static String readResponse(HttpURLConnection conn) throws IOException {
@@ -305,25 +302,16 @@ public class CouchbaseRestAPI {
         }
     }
 
-    public static String callEndpoint(boolean isGet, String endpoint, String serverURL, String data) throws Exception {
-        HttpURLConnection conn = setupConnection(isGet, endpoint, serverURL, data);
-
-        if (conn.getResponseCode() != 200) {
-            throw new Exception("HTTP error code: " + conn.getResponseCode());
+    private static String callEndpoint(ConnectionAuthentication auth, boolean isGet, CouchbaseService service,
+                                       String path, String server, String data) throws Exception {
+        HttpURLConnection conn = setupConnection(auth, isGet, service, path, server, data);
+        try {
+            int status = conn.getResponseCode();
+            if (status != 200) throw new IOException("HTTP error code: " + status);
+            return readResponse(conn);
+        } finally {
+            conn.disconnect();
         }
-
-        return readResponse(conn);
-    }
-
-    public static CompletableFuture<String> callEndpointAllowErrors(boolean isGet, String endpoint, String serverURL, String data) {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                HttpURLConnection conn = setupConnection(isGet, endpoint, serverURL, data);
-                return readResponse(conn);
-            } catch (Exception e) {
-                throw new RuntimeException(e);
-            }
-        }, executor);
     }
 
     private static final ExecutorService executor = Executors.newFixedThreadPool(10);

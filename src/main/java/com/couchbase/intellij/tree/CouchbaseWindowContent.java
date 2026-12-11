@@ -221,7 +221,9 @@ public class CouchbaseWindowContent extends JPanel {
                     return rendered;
                 } else if (userObject instanceof ConnectionNodeDescriptor) {
                     ConnectionNodeDescriptor descriptor = (ConnectionNodeDescriptor) userObject;
-                    if (descriptor.getText().equals(ActiveCluster.getInstance().getId()) && ActiveCluster.getInstance().isReadOnlyMode()) {
+                    String connectionId = descriptor.getSavedCluster().getId();
+                    if (connectionId == null) connectionId = descriptor.getText();
+                    if (connectionId.equals(ActiveCluster.getInstance().getId()) && ActiveCluster.getInstance().isReadOnlyMode()) {
                         return new IconPanel(descriptor.getIcon(), IconLoader.getIcon("/assets/icons/eye.svg", CouchbaseWindowContent.class), new JLabel(descriptor.getText()));
 
                     } else {

@@ -27,9 +27,10 @@ public abstract class PasswordConnectionAction extends AnAction {
             ToolAvailability.update(event.getPresentation(), tool, requiresWrite, getTemplatePresentation().getDescription());
             return;
         }
-        boolean certificate = ActiveCluster.getInstance().usesCertificateAuthentication();
-        event.getPresentation().setEnabled(!certificate);
-        event.getPresentation().setDescription(certificate ? REQUIRES_PASSWORD : getTemplatePresentation().getDescription());
+        ActiveCluster active = ActiveCluster.getInstance();
+        boolean requiresPassword = active.usesCertificateAuthentication() || active.usesJwtAuthentication();
+        event.getPresentation().setEnabled(!requiresPassword);
+        event.getPresentation().setDescription(requiresPassword ? REQUIRES_PASSWORD : getTemplatePresentation().getDescription());
     }
 
     @Override public @NotNull ActionUpdateThread getActionUpdateThread() { return ActionUpdateThread.BGT; }

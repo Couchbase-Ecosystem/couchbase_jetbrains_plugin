@@ -62,6 +62,55 @@ them. Stop this cluster with `docker stop couchbase-plugin-certificate`.
 > **_NOTE:_** If you inform the "Default Bucket" field anc click on "Test Connection" we will run the SDK Doctor
 > utility, which helps you to identify potential problems with your connection.
 
+### Connect with OAuth 2.0 (JWT)
+
+Select **OAuth 2.0 (JWT)** under **Credentials → Authentication**. Enter the
+identity provider's HTTPS **Token endpoint**, **Client ID**, and **Client secret**
+for an OAuth 2.0 client that can use the client credentials grant. The provider
+must return a signed JWT access token for the Couchbase resource.
+
+Expand **OAuth request options** if your provider requires scopes or a target.
+Use **HTTP Basic** (`client_secret_basic`) or **Request body** (`client_secret_post`)
+to match the provider's client configuration. Enter scopes as a space-separated
+list. Set **Target parameter** to `audience` or `resource` if required.
+
+The plugin enables TLS and verifies the Couchbase server certificate and
+hostname. Use a host name covered by that certificate and select a PEM
+**Server CA** if the cluster uses a private CA. The client secret is stored in
+the IDE Password Safe. The plugin obtains an access token when connecting and
+refreshes it on the live SDK connection and explorer REST requests. External
+tools with password-only interfaces require a separate password connection.
+
+For example, with Auth0, register an RS256 custom API and grant a machine-to-machine
+application access to that API. Use `https://<tenant-domain>/oauth/token` as the
+token endpoint. Select the client's configured authentication method, choose
+`audience` as the target parameter, and enter the Auth0 API identifier as the
+target value. The client secret comes from the machine-to-machine application.
+
+On Couchbase Server 8.5, register the JWT issuer under `/settings/jwt` using the
+token's exact issuer URL (including the trailing slash for Auth0), the API
+audience, the `sub` claim, and the issuer's signing keys. For Auth0 the JWKS URI is
+`https://<tenant-domain>/.well-known/jwks.json`. If Couchbase cannot verify the
+JWKS endpoint's TLS certificate with its current trust configuration, add the
+issuer's CA certificates in PEM format to `jwksUriTlsCa` and keep
+`jwksUriTlsVerifyPeer` enabled. This trust configuration is for Couchbase's
+connection to the identity provider. The plugin's **Server CA** instead trusts
+the Couchbase cluster.
+
+Enable `oauthBearerEnabled` on `/settings/security` for SDK authentication to
+the Data service. Map the token subject to an external Couchbase user with the
+roles needed for the explorer and the operations you use. An Auth0
+machine-to-machine subject is typically `<client-id>@clients`. **Test Connection**
+requests a token and then checks cluster connectivity and bucket discovery.
+
+For the opt-in live Swing test, set `CB_JWT_HOST`, `CB_JWT_BUCKET`,
+`CB_JWT_SERVER_CA`, `CB_JWT_TOKEN_ENDPOINT`, `CB_JWT_CLIENT_ID`,
+`CB_JWT_AUDIENCE`, and `CB_JWT_SECRET_FILE` (the path to a private file containing
+the client secret). This fixture uses `client_secret_post` and an `audience`
+parameter. Run `./gradlew uiTest --tests '*JwtCouchbaseUiTest'` on a display or
+under `xvfb-run`. Use a test bucket where the external user can read and write a
+document and run SQL++ queries.
+
 ### Connect, Disconnect or Delete a Cluster Connection
 
 Right-click on the connection to open the context menu. From the context menu, you will be able to choose between

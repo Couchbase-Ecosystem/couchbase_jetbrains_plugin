@@ -3,6 +3,8 @@ package com.couchbase.intellij.database;
 import com.couchbase.client.core.env.CertificateAuthenticator;
 import com.couchbase.client.core.env.PasswordAuthenticator;
 import com.couchbase.client.core.env.SecurityConfig;
+import com.couchbase.client.core.util.ConnectionString;
+import com.couchbase.client.java.Cluster;
 import com.couchbase.client.java.ClusterOptions;
 import com.couchbase.intellij.persistence.SavedCluster;
 
@@ -15,6 +17,7 @@ import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.*;
+import java.util.concurrent.ScheduledExecutorService;
 
 /** One authentication configuration for both the SDK and the explorer's REST requests. */
 public final class ConnectionAuthentication {
@@ -26,20 +29,32 @@ public final class ConnectionAuthentication {
     private final String secret;
     private final KeyManagerFactory keyManagers;
     private final SSLSocketFactory sslSocketFactory;
+    private final JwtCredentials jwt;
 
     private ConnectionAuthentication(SavedCluster settings, String secret, KeyManagerFactory keys,
-                                     SSLSocketFactory sockets) {
+                                     SSLSocketFactory sockets, JwtCredentials jwt) {
         this.settings = settings;
         this.secret = secret;
         this.keyManagers = keys;
         this.sslSocketFactory = sockets;
+        this.jwt = jwt;
     }
 
     public static ConnectionAuthentication load(SavedCluster settings, String secret) {
-        if (!settings.usesCertificateAuthentication()) {
-            return new ConnectionAuthentication(settings, secret, null, null);
+        if (settings.usesJwtAuthentication()) {
+            validateJwtTls(settings);
+            SSLSocketFactory sockets;
+            try {
+                sockets = secureSockets(settings, null);
+            } catch (Exception ex) {
+                throw new IllegalArgumentException("Could not load the server CA certificate.", ex);
+            }
+            return new ConnectionAuthentication(settings, null, null, sockets, JwtCredentials.load(settings, secret));
         }
-        if (!settings.isSslEnable() || !settings.getUrl().startsWith("couchbases://")) {
+        if (!settings.usesCertificateAuthentication()) {
+            return new ConnectionAuthentication(settings, secret, null, null, null);
+        }
+        if (!settings.isSslEnable() || settings.getUrl() == null || !settings.getUrl().startsWith("couchbases://")) {
             throw new IllegalArgumentException("Client certificate authentication requires a secure couchbases:// connection.");
         }
         try {
@@ -66,31 +81,7 @@ public final class ConnectionAuthentication {
                 }
                 KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
                 kmf.init(store, password);
-                TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-                if (settings.getServerCaCertificatePath() == null || settings.getServerCaCertificatePath().isBlank()) {
-                    // Same default trust as the SDK: the JVM's CA certificates plus the Capella CA, so the REST
-                    // views reach a Capella cluster that the SDK already connects to.
-                    KeyStore trust = KeyStore.getInstance(KeyStore.getDefaultType());
-                    trust.load(null, null);
-                    int index = 0;
-                    for (X509Certificate certificate : SecurityConfig.defaultCaCertificates()) {
-                        trust.setCertificateEntry("default-" + index++, certificate);
-                    }
-                    tmf.init(trust);
-                } else {
-                    KeyStore trust = KeyStore.getInstance(KeyStore.getDefaultType());
-                    trust.load(null, null);
-                    try (InputStream in = Files.newInputStream(Path.of(settings.getServerCaCertificatePath()))) {
-                        var certificates = CertificateFactory.getInstance("X.509").generateCertificates(in);
-                        if (certificates.isEmpty()) throw new IllegalArgumentException("The server CA file contains no certificates.");
-                        int index = 0;
-                        for (var certificate : certificates) trust.setCertificateEntry("ca-" + index++, certificate);
-                    }
-                    tmf.init(trust);
-                }
-                SSLContext context = SSLContext.getInstance("TLS");
-                context.init(kmf.getKeyManagers(), tmf.getTrustManagers(), null);
-                return new ConnectionAuthentication(settings, secret, kmf, context.getSocketFactory());
+                return new ConnectionAuthentication(settings, null, kmf, secureSockets(settings, kmf), null);
             } finally {
                 Arrays.fill(password, '\0');
             }
@@ -101,27 +92,97 @@ public final class ConnectionAuthentication {
         }
     }
 
-    public ClusterOptions clusterOptions() {
-        if (!settings.usesCertificateAuthentication()) {
-            return settings.getLDAP()
-                    ? ClusterOptions.clusterOptions(PasswordAuthenticator.ldapCompatible(settings.getUsername(), secret))
-                    : ClusterOptions.clusterOptions(settings.getUsername(), secret);
+    private static void validateJwtTls(SavedCluster settings) {
+        if (!settings.isSslEnable() || settings.getUrl() == null || !settings.getUrl().startsWith("couchbases://")) {
+            throw new IllegalArgumentException("JWT authentication requires a secure couchbases:// connection.");
         }
-        return ClusterOptions.clusterOptions(CertificateAuthenticator.fromKeyManagerFactory(() -> keyManagers))
-                .environment(env -> env.securityConfig(security -> {
-                    security.enableTls(true);
-                    if (settings.getServerCaCertificatePath() != null && !settings.getServerCaCertificatePath().isBlank()) {
-                        security.trustCertificate(Path.of(settings.getServerCaCertificatePath()));
-                    }
-                }));
+        var params = ConnectionString.create(settings.getUrl() + Objects.toString(settings.getQueryParams(), "")).params();
+        for (String setting : List.of("enableTls", "enableHostnameVerification", "enableCertificateVerification")) {
+            String name = "security." + setting;
+            if (!"true".equalsIgnoreCase(params.getOrDefault(name, "true"))
+                    || !"true".equalsIgnoreCase(System.getProperty("com.couchbase.env." + name, "true"))) {
+                throw new IllegalArgumentException("JWT authentication requires TLS with certificate and hostname verification.");
+            }
+        }
+        if (!"peer".equals(params.getOrDefault("tls_verify", "peer"))) {
+            throw new IllegalArgumentException("JWT authentication requires server certificate verification.");
+        }
+    }
+
+    private static SSLSocketFactory secureSockets(SavedCluster settings, KeyManagerFactory keys) throws Exception {
+        KeyStore trust = KeyStore.getInstance(KeyStore.getDefaultType());
+        trust.load(null, null);
+        int index = 0;
+        if (settings.getServerCaCertificatePath() == null || settings.getServerCaCertificatePath().isBlank()) {
+            // Match the SDK's default trust, including its bundled Capella CA.
+            for (X509Certificate certificate : SecurityConfig.defaultCaCertificates()) {
+                trust.setCertificateEntry("default-" + index++, certificate);
+            }
+        } else {
+            try (InputStream in = Files.newInputStream(Path.of(settings.getServerCaCertificatePath()))) {
+                var certificates = CertificateFactory.getInstance("X.509").generateCertificates(in);
+                if (certificates.isEmpty()) throw new IllegalArgumentException("The server CA file contains no certificates.");
+                for (var certificate : certificates) trust.setCertificateEntry("ca-" + index++, certificate);
+            }
+        }
+        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(trust);
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(keys == null ? null : keys.getKeyManagers(), tmf.getTrustManagers(), null);
+        return context.getSocketFactory();
+    }
+
+    public ClusterOptions clusterOptions() {
+        if (jwt != null) {
+            return configureTls(ClusterOptions.clusterOptions(jwt.authenticator()));
+        }
+        if (keyManagers != null) {
+            return configureTls(ClusterOptions.clusterOptions(CertificateAuthenticator.fromKeyManagerFactory(() -> keyManagers)));
+        }
+        return settings.getLDAP()
+                ? ClusterOptions.clusterOptions(PasswordAuthenticator.ldapCompatible(settings.getUsername(), secret))
+                : ClusterOptions.clusterOptions(settings.getUsername(), secret);
+    }
+
+    private ClusterOptions configureTls(ClusterOptions options) {
+        return options.environment(env -> env.securityConfig(security -> {
+            security.enableTls(true);
+            if (settings.getServerCaCertificatePath() != null && !settings.getServerCaCertificatePath().isBlank()) {
+                security.trustCertificate(Path.of(settings.getServerCaCertificatePath()));
+            }
+        }));
+    }
+
+    void startRefresh(Cluster cluster, ScheduledExecutorService scheduler) {
+        if (jwt != null) jwt.startRefresh(scheduler, cluster::authenticator);
+    }
+
+    void stopRefresh() {
+        if (jwt != null) jwt.stopRefresh();
+    }
+
+    public String clusterUrl() {
+        return settings.getUrl();
+    }
+
+    public boolean tlsEnabled() {
+        return settings.isSslEnable();
+    }
+
+    public boolean hasTlsConfiguration() {
+        return sslSocketFactory != null;
     }
 
     public void configureRestConnection(HttpURLConnection connection) {
-        if (settings.usesCertificateAuthentication()) {
+        if (sslSocketFactory != null) {
             if (!(connection instanceof HttpsURLConnection secure)) {
-                throw new IllegalArgumentException("Client certificates require HTTPS.");
+                throw new IllegalArgumentException("This authentication method requires HTTPS.");
             }
             secure.setSSLSocketFactory(sslSocketFactory);
+            if (jwt != null) {
+                secure.setInstanceFollowRedirects(false);
+                secure.setRequestProperty("Authorization", jwt.authenticator().getAuthHeaderValue());
+            }
         } else {
             String credentials = settings.getUsername() + ":" + secret;
             connection.setRequestProperty("Authorization", "Basic " + Base64.getEncoder()

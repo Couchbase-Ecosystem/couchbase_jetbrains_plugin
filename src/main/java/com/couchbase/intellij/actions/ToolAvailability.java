@@ -31,7 +31,7 @@ public final class ToolAvailability {
     /** Why the tool cannot be used on the active connection right now, or null when it can. */
     public static @Nullable String unavailableReason(CBTools.Type tool, boolean requiresWrite) {
         ActiveCluster active = ActiveCluster.getInstance();
-        if (active.usesCertificateAuthentication()) return PasswordConnectionAction.REQUIRES_PASSWORD;
+        if (active.usesCertificateAuthentication() || active.usesJwtAuthentication()) return PasswordConnectionAction.REQUIRES_PASSWORD;
         if (requiresWrite && active.isReadOnlyMode()) return READ_ONLY;
         CBTool status = CBTools.getTool(tool);
         if (status.getStatus() == ToolStatus.DOWNLOADING) {

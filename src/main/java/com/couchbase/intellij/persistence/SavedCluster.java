@@ -19,6 +19,30 @@ public class SavedCluster {
     private String clientKeyStorePath;
     private String serverCaCertificatePath;
 
+    private String oauthTokenEndpoint;
+    private String oauthClientId;
+    private String oauthScope;
+    private String oauthTargetParameter;
+    private String oauthTargetValue;
+    private boolean oauthSecretInBody;
+
+    public boolean usesJwtAuthentication() {
+        return "oauth".equals(authenticationType);
+    }
+
+    public String getOauthTokenEndpoint() { return oauthTokenEndpoint; }
+    public void setOauthTokenEndpoint(String value) { oauthTokenEndpoint = value; }
+    public String getOauthClientId() { return oauthClientId; }
+    public void setOauthClientId(String value) { oauthClientId = value; }
+    public String getOauthScope() { return oauthScope; }
+    public void setOauthScope(String value) { oauthScope = value; }
+    public String getOauthTargetParameter() { return oauthTargetParameter; }
+    public void setOauthTargetParameter(String value) { oauthTargetParameter = value; }
+    public String getOauthTargetValue() { return oauthTargetValue; }
+    public void setOauthTargetValue(String value) { oauthTargetValue = value; }
+    public boolean isOauthSecretInBody() { return oauthSecretInBody; }
+    public void setOauthSecretInBody(boolean value) { oauthSecretInBody = value; }
+
     public boolean usesCertificateAuthentication() {
         return "certificate".equals(authenticationType);
     }

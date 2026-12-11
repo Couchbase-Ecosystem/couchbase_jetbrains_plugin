@@ -9,7 +9,7 @@ public class ConnectionNodeDescriptor extends NodeDescriptor {
     private boolean isActive;
 
     public ConnectionNodeDescriptor(String name, SavedCluster savedCluster, boolean isActive) {
-        super(name, isActive ? IconLoader.getIcon("/assets/icons/couchbase-active.svg", ConnectionNodeDescriptor.class) : IconLoader.getIcon("/assets/icons/couchbase.svg", ConnectionNodeDescriptor.class));
+        super(savedCluster.usesJwtAuthentication() ? savedCluster.getName() : name, isActive ? IconLoader.getIcon("/assets/icons/couchbase-active.svg", ConnectionNodeDescriptor.class) : IconLoader.getIcon("/assets/icons/couchbase.svg", ConnectionNodeDescriptor.class));
         this.savedCluster = savedCluster;
         this.isActive = isActive;
     }

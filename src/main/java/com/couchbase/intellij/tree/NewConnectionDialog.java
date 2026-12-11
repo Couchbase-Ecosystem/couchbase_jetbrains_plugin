@@ -1,6 +1,7 @@
 package com.couchbase.intellij.tree;
 
 
+import com.couchbase.intellij.database.ConnectionAuthentication;
 import com.couchbase.intellij.database.DataLoader;
 import com.couchbase.intellij.persistence.ClusterAlreadyExistsException;
 import com.couchbase.intellij.persistence.Clusters;
@@ -61,6 +62,15 @@ public class NewConnectionDialog extends DialogWrapper {
     private TextFieldWithBrowseButton keyStoreField;
     private TextFieldWithBrowseButton serverCaField;
     private JPasswordField keyStorePasswordField;
+    private JBTextField oauthEndpointField;
+    private JBTextField oauthClientIdField;
+    private JBTextField oauthScopeField;
+    private ComboBox<String> oauthClientAuthentication;
+    private ComboBox<String> oauthTargetParameter;
+    private JBTextField oauthTargetValue;
+    private JLabel oauthTargetLabel;
+    private JPasswordField oauthClientSecretField;
+    private TextFieldWithBrowseButton oauthCaField;
     private JPanel ldapPanel;
     private JButton testConnectionButton;
     private JButton saveButton;
@@ -166,8 +176,16 @@ public class NewConnectionDialog extends DialogWrapper {
 
     private void handleTestConnection() { runConnectionCheck(false); }
 
-    private boolean certificateAuthentication() {
-        return authenticationType.getSelectedIndex() == 1;
+    private String selectedAuthentication() {
+        return switch (authenticationType.getSelectedIndex()) {
+            case 1 -> "certificate";
+            case 2 -> "oauth";
+            default -> "password";
+        };
+    }
+
+    private boolean passwordAuthentication() {
+        return "password".equals(selectedAuthentication());
     }
 
     private SavedCluster connectionSettings() {
@@ -176,11 +194,23 @@ public class NewConnectionDialog extends DialogWrapper {
         settings.setUrl(DataLoader.adjustClusterProtocol(getBaseUrl(hostTextField.getText().trim()), enableSSLCheckBox.isSelected()));
         settings.setQueryParams(getQueryParams(hostTextField.getText().trim()));
         settings.setSslEnable(enableSSLCheckBox.isSelected());
-        settings.setAuthenticationType(certificateAuthentication() ? "certificate" : "password");
-        settings.setUsername(certificateAuthentication() ? "" : usernameTextField.getText().trim());
-        settings.setLDAP(!certificateAuthentication() && ldapAuthCheckbox.isSelected());
-        settings.setClientKeyStorePath(keyStoreField.getText().trim());
-        settings.setServerCaCertificatePath(serverCaField.getText().trim());
+        settings.setAuthenticationType(selectedAuthentication());
+        settings.setUsername(passwordAuthentication() ? usernameTextField.getText().trim() : "");
+        settings.setLDAP(passwordAuthentication() && ldapAuthCheckbox.isSelected());
+        if (settings.usesCertificateAuthentication()) {
+            settings.setClientKeyStorePath(keyStoreField.getText().trim());
+            settings.setServerCaCertificatePath(serverCaField.getText().trim());
+        } else if (settings.usesJwtAuthentication()) {
+            settings.setOauthTokenEndpoint(oauthEndpointField.getText().trim());
+            settings.setOauthClientId(oauthClientIdField.getText().trim());
+            settings.setOauthScope(oauthScopeField.getText().trim());
+            settings.setOauthSecretInBody(oauthClientAuthentication.getSelectedIndex() == 1);
+            if (oauthTargetParameter.getSelectedIndex() > 0) {
+                settings.setOauthTargetParameter((String) oauthTargetParameter.getSelectedItem());
+                settings.setOauthTargetValue(oauthTargetValue.getText().trim());
+            }
+            settings.setServerCaCertificatePath(oauthCaField.getText().trim());
+        }
         settings.setDefaultBucket(defaultBucketTextField.getText().trim().isEmpty() ? null : defaultBucketTextField.getText().trim());
         settings.options(options);
         if (savedCluster != null) {
@@ -201,18 +231,26 @@ public class NewConnectionDialog extends DialogWrapper {
         }
         hideErrorLabel();
         SavedCluster settings = connectionSettings();
-        String secret = new String(certificateAuthentication() ? keyStorePasswordField.getPassword() : passwordField.getPassword());
+        JPasswordField secretField = switch (selectedAuthentication()) {
+            case "certificate" -> keyStorePasswordField;
+            case "oauth" -> oauthClientSecretField;
+            default -> passwordField;
+        };
+        char[] chars = secretField.getPassword();
+        String secret = new String(chars);
+        java.util.Arrays.fill(chars, '\0');
         saveButton.setEnabled(false);
         testConnectionButton.setEnabled(false);
         messageLabel.setText("Trying to Connect...");
         var modality = com.intellij.openapi.application.ModalityState.current();
-        boolean runDoctor = !save && !settings.usesCertificateAuthentication() && settings.getDefaultBucket() != null;
+        boolean runDoctor = !save && passwordAuthentication() && settings.getDefaultBucket() != null;
         if (runDoctor) {
             consoleScrollPane.setVisible(true);
             thirdPanel.revalidate();
             ((DefaultTableModel) eventLogTable.getModel()).setRowCount(0);
         }
         ApplicationManager.getApplication().executeOnPooledThread(() -> {
+            boolean oauthReady = false;
             try {
                 if (runDoctor) {
                     SdkDoctorRunner.run(settings.getUrl(), settings.isSslEnable(), settings.getDefaultBucket(), settings.getUsername(), secret,
@@ -220,7 +258,14 @@ public class NewConnectionDialog extends DialogWrapper {
                                 if (!isDisposed()) ((DefaultTableModel) eventLogTable.getModel()).addRow(new Object[]{line});
                             }, modality));
                 }
-                Set<String> buckets = DataLoader.listBucketNames(settings, secret);
+                ConnectionAuthentication authentication = ConnectionAuthentication.load(settings, secret);
+                oauthReady = settings.usesJwtAuthentication();
+                if (oauthReady) {
+                    ApplicationManager.getApplication().invokeLater(() -> {
+                        if (!isDisposed()) messageLabel.setText("OAuth token received. Connecting to Couchbase...");
+                    }, modality);
+                }
+                Set<String> buckets = DataLoader.listBucketNames(settings, authentication);
                 if (settings.getDefaultBucket() != null && !buckets.contains(settings.getDefaultBucket())) {
                     throw new IllegalArgumentException("The bucket '" + settings.getDefaultBucket() + "' is not present in this cluster.");
                 }
@@ -248,11 +293,12 @@ public class NewConnectionDialog extends DialogWrapper {
                 }, modality);
             } catch (Exception ex) {
                 Log.error("Connection test failed", ex);
+                String failure = oauthReady ? "OAuth token received. Couchbase connection failed. " : "Connection failed. ";
                 ApplicationManager.getApplication().invokeLater(() -> {
                     if (isDisposed()) return;
                     messageLabel.setText("");
                     String detail = ex.getMessage();
-                    showErrorLabel("<html>Connection failed. " + com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(
+                    showErrorLabel("<html>" + failure + com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(
                             detail == null ? "Check your connection and authentication settings." : detail) + "</html>");
                     saveButton.setEnabled(true);
                     testConnectionButton.setEnabled(true);
@@ -273,12 +319,24 @@ public class NewConnectionDialog extends DialogWrapper {
             errors.add("Connection String can't be empty");
         }
 
-        if (certificateAuthentication()) {
-            validateFile(keyStoreField.getText(), "Client keystore", true, errors);
-            validateFile(serverCaField.getText(), "Server CA certificate", false, errors);
-        } else {
-            if (usernameTextField.getText().trim().isEmpty()) errors.add("Username can't be empty");
-            if (passwordField.getPassword().length == 0) errors.add("Password can't be empty");
+        switch (selectedAuthentication()) {
+            case "certificate" -> {
+                validateFile(keyStoreField.getText(), "Client keystore", true, errors);
+                validateFile(serverCaField.getText(), "Server CA certificate", false, errors);
+            }
+            case "oauth" -> {
+                if (oauthEndpointField.getText().isBlank()) errors.add("Token endpoint can't be empty");
+                if (oauthClientIdField.getText().isBlank()) errors.add("Client ID can't be empty");
+                if (oauthTargetParameter.getSelectedIndex() > 0 && oauthTargetValue.getText().isBlank()) {
+                    errors.add(oauthTargetLabel.getText() + " can't be empty");
+                }
+                if (oauthClientSecretField.getDocument().getLength() == 0) errors.add("Client secret can't be empty");
+                validateFile(oauthCaField.getText(), "Server CA certificate", false, errors);
+            }
+            default -> {
+                if (usernameTextField.getText().trim().isEmpty()) errors.add("Username can't be empty");
+                if (passwordField.getDocument().getLength() == 0) errors.add("Password can't be empty");
+            }
         }
         return errors;
     }
@@ -296,7 +354,7 @@ public class NewConnectionDialog extends DialogWrapper {
     }
 
     private void checkSSL() {
-        if (certificateAuthentication() || hostTextField.getText().contains("cloud.couchbase.com")
+        if (!passwordAuthentication() || hostTextField.getText().contains("cloud.couchbase.com")
                 || hostTextField.getText().startsWith("https://")
                 || hostTextField.getText().startsWith("couchbases://")) {
             enableSSLCheckBox.setSelected(true);
@@ -354,7 +412,8 @@ public class NewConnectionDialog extends DialogWrapper {
         JPanel panel = new JPanel(new BorderLayout(0, 6));
         panel.add(new TitledSeparator("Credentials"), BorderLayout.NORTH);
         JPanel contents = new JPanel(new BorderLayout(0, 6));
-        authenticationType = new ComboBox<>(new String[]{"Username and password", "Client certificate"});
+        authenticationType = new ComboBox<>(new String[]{
+                "Username and password", "Client certificate", "OAuth 2.0 (JWT)"});
         authenticationType.setName("connectionAuthentication");
         JPanel selector = new JPanel(new GridBagLayout());
         addCredentialRow(selector, 0, "Authentication", authenticationType);
@@ -388,6 +447,7 @@ public class NewConnectionDialog extends DialogWrapper {
         hint.fill = GridBagConstraints.HORIZONTAL; hint.insets = JBUI.insets(4, 5);
         certificateCard.add(help, hint);
         credentialCards.add(certificateCard, "certificate");
+        addOAuthCredentialCard();
         contents.add(credentialCards, BorderLayout.CENTER);
         panel.add(contents, BorderLayout.CENTER);
         authenticationType.addActionListener(e -> updateAuthenticationFields());
@@ -398,12 +458,89 @@ public class NewConnectionDialog extends DialogWrapper {
                 serverCaField.setText(java.util.Objects.toString(savedCluster.getServerCaCertificatePath(), ""));
                 keyStorePasswordField.setText(DataLoader.getClusterPassword(savedCluster));
                 authenticationType.setSelectedIndex(1);
+            } else if (savedCluster.usesJwtAuthentication()) {
+                oauthEndpointField.setText(savedCluster.getOauthTokenEndpoint());
+                oauthClientIdField.setText(savedCluster.getOauthClientId());
+                oauthClientSecretField.setText(DataLoader.getClusterPassword(savedCluster));
+                oauthScopeField.setText(savedCluster.getOauthScope());
+                oauthClientAuthentication.setSelectedIndex(savedCluster.isOauthSecretInBody() ? 1 : 0);
+                if (savedCluster.getOauthTargetParameter() != null) {
+                    oauthTargetParameter.setSelectedItem(savedCluster.getOauthTargetParameter());
+                }
+                oauthTargetValue.setText(savedCluster.getOauthTargetValue());
+                oauthCaField.setText(savedCluster.getServerCaCertificatePath());
+                authenticationType.setSelectedIndex(2);
             } else {
                 passwordField.setText(DataLoader.getClusterPassword(savedCluster));
             }
         }
         updateAuthenticationFields();
         return panel;
+    }
+
+    private void addOAuthCredentialCard() {
+        String caDescription = "Optional PEM file containing trusted Couchbase server CA certificates.";
+        JPanel oauthCard = new JPanel(new GridBagLayout());
+        oauthEndpointField = new JBTextField(25);
+        oauthEndpointField.setName("connectionOauthEndpoint");
+        oauthEndpointField.getEmptyText().setText("https://login.example.com/oauth2/token");
+        oauthClientIdField = new JBTextField(25);
+        oauthClientIdField.setName("connectionOauthClientId");
+        oauthClientSecretField = new JPasswordField(25);
+        oauthClientSecretField.setName("connectionOauthClientSecret");
+        oauthCaField = certificateFileField("connectionOauthCa", "Choose server CA certificate", caDescription);
+        oauthCaField.getTextField().setColumns(25);
+        addCredentialRow(oauthCard, 0, "Token endpoint", oauthEndpointField,
+                "Enter the identity provider's HTTPS token endpoint. Look for token_endpoint in its OpenID Connect discovery document. "
+                        + "For Auth0, use https://<tenant-domain>/oauth/token.");
+        addCredentialRow(oauthCard, 1, "Client ID", oauthClientIdField,
+                "Copy the Client ID from the OAuth application registered with your provider. The application must allow the client credentials grant.");
+        addCredentialRow(oauthCard, 2, "Client secret", oauthClientSecretField,
+                "Copy the secret from the same application's credentials page. IntelliJ stores it in Password Safe.");
+        addCredentialRow(oauthCard, 3, "Server CA (optional)", oauthCaField,
+                "Choose the PEM file for the CA that signed the Couchbase server's TLS certificate. "
+                        + "Leave this empty if the cluster already uses a trusted CA.");
+        JBLabel help = new JBLabel("<html>Client credentials grant. The plugin obtains and renews<br>the token automatically.</html>");
+        help.setForeground(com.intellij.util.ui.UIUtil.getContextHelpForeground());
+        addCredentialRow(oauthCard, 4, "", help);
+
+        JPanel requestOptions = new JPanel(new GridBagLayout());
+        oauthClientAuthentication = new ComboBox<>(new String[]{"HTTP Basic (client_secret_basic)", "Request body (client_secret_post)"});
+        oauthClientAuthentication.setName("connectionOauthClientAuthentication");
+        oauthScopeField = new JBTextField(25);
+        oauthScopeField.setName("connectionOauthScope");
+        oauthScopeField.getEmptyText().setText("Space-separated, if required");
+        oauthTargetParameter = new ComboBox<>(new String[]{"None", "audience", "resource"});
+        oauthTargetParameter.setName("connectionOauthTargetParameter");
+        oauthTargetValue = new JBTextField(25);
+        oauthTargetValue.setName("connectionOauthTargetValue");
+        addCredentialRow(requestOptions, 0, "Client authentication", oauthClientAuthentication,
+                "Match the token endpoint authentication method configured for your OAuth client. "
+                        + "Choose HTTP Basic for client_secret_basic or Request body for client_secret_post.");
+        addCredentialRow(requestOptions, 1, "Scopes", oauthScopeField,
+                "Enter any scopes your provider requires for the Couchbase resource, separated by spaces. "
+                        + "Leave this empty if the provider supplies defaults.");
+        addCredentialRow(requestOptions, 2, "Target parameter", oauthTargetParameter,
+                "Choose the parameter your provider expects. Auth0 uses audience for the API identifier. "
+                        + "Some providers use resource for a resource URI. Choose None if your provider needs neither.");
+        var targetInput = TemplateUtil.createComponentWithBalloon(oauthTargetValue,
+                "For audience, enter the exact API identifier registered with the provider. "
+                        + "For resource, enter the absolute resource URI, without a URL fragment.");
+        oauthTargetLabel = addCredentialRow(requestOptions, 3, "Audience", oauthTargetValue, targetInput);
+        targetInput.setVisible(false);
+        oauthTargetLabel.setVisible(false);
+        oauthTargetParameter.addActionListener(event -> {
+            boolean hasTarget = oauthTargetParameter.getSelectedIndex() > 0;
+            oauthTargetLabel.setText(oauthTargetParameter.getSelectedIndex() == 2 ? "Resource URI" : "Audience");
+            oauthTargetLabel.setVisible(hasTarget);
+            targetInput.setVisible(hasTarget);
+            requestOptions.revalidate();
+        });
+
+        JPanel oauthWrapper = new JPanel(new BorderLayout());
+        oauthWrapper.add(oauthCard, BorderLayout.NORTH);
+        oauthWrapper.add(new CollapsiblePanel("OAuth request options", requestOptions), BorderLayout.CENTER);
+        credentialCards.add(oauthWrapper, "oauth");
     }
 
     private TextFieldWithBrowseButton certificateFileField(String name, String title, String description) {
@@ -415,24 +552,33 @@ public class NewConnectionDialog extends DialogWrapper {
         return field;
     }
 
-    private static void addCredentialRow(JPanel panel, int row, String text, JComponent field) {
+    private static JLabel addCredentialRow(JPanel panel, int row, String text, JComponent field) {
+        return addCredentialRow(panel, row, text, field, field);
+    }
+
+    private static JLabel addCredentialRow(JPanel panel, int row, String text, JComponent field, String hint) {
+        return addCredentialRow(panel, row, text, field, TemplateUtil.createComponentWithBalloon(field, hint));
+    }
+
+    private static JLabel addCredentialRow(JPanel panel, int row, String text, JComponent field, JComponent editor) {
         GridBagConstraints gbc = new GridBagConstraints();
         gbc.gridx = 0; gbc.gridy = row; gbc.anchor = GridBagConstraints.WEST;
         gbc.insets = JBUI.insets(5); gbc.fill = GridBagConstraints.HORIZONTAL;
         JLabel label = new JLabel(text);
-        label.setPreferredSize(new Dimension(JBUI.scale(125), label.getPreferredSize().height));
+        label.setPreferredSize(new Dimension(Math.max(JBUI.scale(125), label.getPreferredSize().width), label.getPreferredSize().height));
         label.setLabelFor(field instanceof TextFieldWithBrowseButton browse ? browse.getTextField() : field);
         panel.add(label, gbc);
         gbc.gridx = 1; gbc.weightx = 1;
-        panel.add(field, gbc);
+        panel.add(editor, gbc);
+        return label;
     }
 
     private void updateAuthenticationFields() {
-        boolean certificate = certificateAuthentication();
-        ((CardLayout) credentialCards.getLayout()).show(credentialCards, certificate ? "certificate" : "password");
-        enableSSLCheckBox.setEnabled(!certificate);
-        if (certificate) enableSSLCheckBox.setSelected(true);
-        ldapPanel.setVisible(!certificate);
+        ((CardLayout) credentialCards.getLayout()).show(credentialCards, selectedAuthentication());
+        boolean password = passwordAuthentication();
+        enableSSLCheckBox.setEnabled(password);
+        if (!password) enableSSLCheckBox.setSelected(true);
+        ldapPanel.setVisible(password);
         credentialCards.revalidate();
         credentialCards.repaint();
     }
